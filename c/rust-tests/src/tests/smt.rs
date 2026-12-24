@@ -8,6 +8,7 @@ use sparse_merkle_tree::blake2b::{Blake2b, Blake2bBuilder};
 use sparse_merkle_tree::traits::Hasher;
 use sparse_merkle_tree::{default_store::DefaultStore, SparseMerkleTree, H256};
 use std::collections::HashMap;
+use std::convert::TryFrom;
 use std::fs;
 
 #[link(name = "dl-c-impl", kind = "static")]
@@ -94,7 +95,7 @@ impl SmtCImpl {
                 hash.as_mut_ptr(),
                 self.state_ptr,
                 proof.as_ptr(),
-                proof.len() as u32,
+                u32::try_from(proof.len()).map_err(|_| 84)?,
             )
         };
         ffi_smt_result(hash, code)
@@ -107,7 +108,7 @@ impl SmtCImpl {
                 root.as_ptr(),
                 self.state_ptr,
                 proof.as_ptr(),
-                proof.len() as u32,
+                u32::try_from(proof.len()).map_err(|_| 84)?,
             )
         };
         ffi_smt_result((), code)
@@ -254,6 +255,21 @@ fn test_strict_normalization() {
     let mut empty = SmtCImpl::new(0);
     empty.normalize().unwrap();
     assert_eq!(empty.insert(&k, &k), Err(80));
+}
+
+#[test]
+fn test_truncated_sibling_payloads() {
+    let mut state = SmtCImpl::new(1);
+    state.insert(&[1; 32], &[2; 32]).unwrap();
+    for (op, size) in [(0x50, 32), (0x51, 65)] {
+        let mut proof = vec![0x4c, op];
+        proof.resize(2 + size, 1);
+        for len in 2..proof.len() {
+            assert_eq!(state.calculate_root(&proof[..len]), Err(84));
+        }
+        proof.extend_from_slice(&[0x4f, 255]);
+        assert!(state.calculate_root(&proof).is_ok());
+    }
 }
 
 #[test]

@@ -1,8 +1,16 @@
 use crate::H256;
-use core::{ptr, result::Result};
+use core::{convert::TryFrom, ptr, result::Result};
 
 extern crate alloc;
 use alloc::{boxed::Box, vec::Vec};
+
+// Match enum SMTErrorCode in c/ckb_smt.h.
+const ERROR_INSUFFICIENT_CAPACITY: i32 = 80;
+const ERROR_INVALID_PROOF: i32 = 84;
+
+fn checked_len(len: usize, error: i32) -> Result<u32, i32> {
+    u32::try_from(len).map_err(|_| error)
+}
 
 #[repr(C)]
 struct smt_pair_t {
@@ -56,6 +64,7 @@ impl SMTBuilder {
     /// Sort proof leaves and reject duplicate keys, even for equal values.
     pub fn build(self) -> Result<SMT, i32> {
         let capacity = self.data.len();
+        let len = checked_len(capacity, ERROR_INSUFFICIENT_CAPACITY)?;
         let mut smt = SMT {
             state: Box::new(smt_state_t {
                 pairs: ptr::null_mut(),
@@ -65,7 +74,7 @@ impl SMTBuilder {
             _buffer: Vec::with_capacity(capacity),
         };
         unsafe {
-            smt_state_init(smt.state.as_mut(), smt._buffer.as_ptr(), capacity as u32);
+            smt_state_init(smt.state.as_mut(), smt._buffer.as_ptr(), len);
 
             for (key, value) in self.data {
                 let ret = smt_state_insert(
@@ -94,12 +103,22 @@ impl SMT {
                 root.as_slice().as_ptr(),
                 self.state.as_ref(),
                 proof.as_ptr(),
-                proof.len() as u32,
+                checked_len(proof.len(), ERROR_INVALID_PROOF)?,
             );
             if 0 != verify_ret {
                 return Err(verify_ret);
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+fn ffi_lengths_must_fit_u32() {
+    let max = u32::MAX as usize;
+    for error in [ERROR_INSUFFICIENT_CAPACITY, ERROR_INVALID_PROOF] {
+        assert_eq!(checked_len(max, error), Ok(u32::MAX));
+        assert_eq!(checked_len(max + 1, error), Err(error));
     }
 }

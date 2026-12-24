@@ -553,7 +553,7 @@ int smt_calculate_root(uint8_t *buffer, const smt_state_t *pairs,
         if (stack_top == 0) {
           return ERROR_INVALID_STACK;
         }
-        if (proof_index + 32 > proof_length) {
+        if (proof_length - proof_index < 32) {
           return ERROR_INVALID_PROOF;
         }
         _smt_merge_value_t sibling_node;
@@ -585,7 +585,7 @@ int smt_calculate_root(uint8_t *buffer, const smt_state_t *pairs,
         if (stack_top == 0) {
           return ERROR_INVALID_STACK;
         }
-        if (proof_index + 65 > proof_length) {
+        if (proof_length - proof_index < 65) {
           return ERROR_INVALID_PROOF;
         }
         _smt_merge_value_t sibling_node;
