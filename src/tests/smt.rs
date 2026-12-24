@@ -155,3 +155,20 @@ proptest! {
         }
     }
 }
+
+#[cfg(feature = "smtc")]
+#[test]
+fn test_ckb_smt_duplicate_keys() {
+    let key = H256::from([1; 32]);
+    let other = H256::from([2; 32]);
+    for value in [key, other] {
+        let builder = SMTBuilder::new()
+            .insert(&key, &key)
+            .unwrap()
+            .insert(&other, &key)
+            .unwrap()
+            .insert(&key, &value)
+            .unwrap();
+        assert!(matches!(builder.build(), Err(84)));
+    }
+}

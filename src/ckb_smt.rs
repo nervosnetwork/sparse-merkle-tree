@@ -23,7 +23,7 @@ extern "C" {
     fn smt_state_init(state: *mut smt_state_t, buffer: *const smt_pair_t, capacity: u32);
 
     fn smt_state_insert(state: *mut smt_state_t, key: *const u8, value: *const u8) -> i32;
-    fn smt_state_normalize(state: *mut smt_state_t);
+    fn smt_state_normalize(state: *mut smt_state_t) -> i32;
     fn smt_verify(
         hash: *const u8,
         state: *const smt_state_t,
@@ -53,6 +53,7 @@ impl SMTBuilder {
         Ok(ret)
     }
 
+    /// Sort proof leaves and reject duplicate keys, even for equal values.
     pub fn build(self) -> Result<SMT, i32> {
         let capacity = self.data.len();
         let mut smt = SMT {
@@ -77,7 +78,10 @@ impl SMTBuilder {
                 }
             }
 
-            smt_state_normalize(smt.state.as_mut());
+            let ret = smt_state_normalize(smt.state.as_mut());
+            if ret != 0 {
+                return Err(ret);
+            }
         }
         Ok(smt)
     }
