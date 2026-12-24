@@ -20,6 +20,7 @@ extern "C" {
     fn smt_state_fetch(state: *mut c_void, key: *const u8, value: *mut u8) -> i32;
     fn smt_state_normalize(state: *mut c_void) -> i32;
     fn smt_state_normalize_updates(state: *mut c_void);
+    fn smt_state_free(state: *mut c_void);
     #[allow(dead_code)]
     fn smt_calculate_root(
         buffer: *mut u8,
@@ -55,9 +56,16 @@ fn ffi_assert_slice_len(slice: &[u8], expected_len: usize) -> Result<(), i32> {
     }
 }
 
+impl Drop for SmtCImpl {
+    fn drop(&mut self) {
+        unsafe { smt_state_free(self.state_ptr) }
+    }
+}
+
 impl SmtCImpl {
     pub fn new(capacity: u32) -> SmtCImpl {
         let state_ptr = unsafe { smt_state_new(capacity) };
+        assert!(!state_ptr.is_null());
         SmtCImpl { state_ptr }
     }
 

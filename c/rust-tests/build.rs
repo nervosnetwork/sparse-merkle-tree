@@ -1,5 +1,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=../ckb_smt.h");
+    println!("cargo:rerun-if-changed=../../src/ckb_smt.c");
 
     cc::Build::new()
         .file("../../src/ckb_smt.c")

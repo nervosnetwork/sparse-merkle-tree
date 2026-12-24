@@ -172,3 +172,28 @@ fn test_ckb_smt_duplicate_keys() {
         assert!(matches!(builder.build(), Err(84)));
     }
 }
+
+#[cfg(feature = "smtc")]
+#[test]
+fn test_ckb_smt_sorted_leaves_and_repeated_verification() {
+    let a = H256::from([1; 32]);
+    let b = H256::from([2; 32]);
+    let mut tree = CkbSMT::default();
+    tree.update(a, b).unwrap();
+    tree.update(b, a).unwrap();
+    let proof = tree
+        .merkle_proof(vec![a, b])
+        .unwrap()
+        .compile(vec![a, b])
+        .unwrap();
+    let smt = SMTBuilder::new()
+        .insert(&b, &a)
+        .unwrap()
+        .insert(&a, &b)
+        .unwrap()
+        .build()
+        .unwrap();
+    smt.verify(tree.root(), &proof.0).unwrap();
+    let moved = Box::new(smt);
+    moved.verify(tree.root(), &proof.0).unwrap();
+}
