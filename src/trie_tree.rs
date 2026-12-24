@@ -165,6 +165,10 @@ impl<H: Hasher + Default, V: Value, S: StoreReadOps<V> + StoreWriteOps<V>>
                     }
                     _ => {
                         if target.is_zero() || last_height == 0 {
+                            if is_delete && another.is_zero() {
+                                self.store.remove_branch(&branch_key)?;
+                                break;
+                            }
                             let insert_value =
                                 MergeValue::shortcut_or_value(key, value_h256, last_height);
                             let (left, right) = if key.is_right(last_height) {
@@ -353,7 +357,12 @@ impl<H: Hasher + Default, V: Value, S: StoreReadOps<V>> SparseMerkleTree<H, V, S
                     let parent_key = leaf_key.parent_path(height);
                     let is_right = leaf_key.is_right(height);
                     let parent_branch_key = BranchKey::new(height, parent_key);
-                    if let Some(parent_branch) = self.store.get_branch(&parent_branch_key)? {
+                    // Older stores can contain empty height-zero branches below a shortcut.
+                    if let Some(parent_branch) = self
+                        .store
+                        .get_branch(&parent_branch_key)?
+                        .filter(|branch| !branch.is_empty())
+                    {
                         let (sibling, current) = if is_right {
                             (parent_branch.left, parent_branch.right)
                         } else {

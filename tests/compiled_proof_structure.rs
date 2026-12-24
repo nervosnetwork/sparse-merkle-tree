@@ -98,3 +98,35 @@ fn refuses_to_compile_duplicate_leaf_keys() {
         Error::CorruptedProof
     );
 }
+
+#[cfg(feature = "trie")]
+#[test]
+fn deleting_height_zero_siblings_preserves_absence_proofs() {
+    use sparse_merkle_tree::{traits::StoreWriteOps, BranchKey, BranchNode};
+
+    for (first, last) in [(key(0), key(1)), (key(1), key(0))] {
+        let mut tree = SMT::default();
+        tree.update(first, key(2)).unwrap();
+        tree.update(last, key(3)).unwrap();
+        tree.update(first, H256::zero()).unwrap();
+        assert_eq!(tree.get(&last), Ok(key(3)));
+        tree.update(last, H256::zero()).unwrap();
+        assert!(tree.store().branches_map().is_empty());
+
+        tree.update(first, key(4)).unwrap();
+        let verify_absence = |tree: &SMT| {
+            let proof = tree.merkle_proof(vec![last]).unwrap();
+            assert_eq!(
+                proof.verify::<Blake2bHasher>(tree.root(), vec![(last, H256::zero())]),
+                Ok(true)
+            );
+        };
+        verify_absence(&tree);
+        // Reopen a store written by an older version with a stale empty branch.
+        let mut store = tree.take_store();
+        store
+            .insert_branch(BranchKey::new(0, key(0)), BranchNode::new_empty())
+            .unwrap();
+        verify_absence(&SMT::new_with_store(store).unwrap());
+    }
+}
