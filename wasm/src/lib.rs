@@ -1,9 +1,9 @@
 use blake2b_ref::{Blake2b, Blake2bBuilder};
-use js_sys::{Array, Uint8Array};
+use js_sys::{Array, ArrayBuffer, Object, Reflect, Uint8Array};
 use sparse_merkle_tree::{
     CompiledMerkleProof, H256, SparseMerkleTree, default_store::DefaultStore, traits::Hasher,
 };
-use wasm_bindgen::{prelude::*, throw_str};
+use wasm_bindgen::prelude::*;
 
 pub struct CkbBlake2bHasher(Blake2b);
 impl Default for CkbBlake2bHasher {
@@ -36,32 +36,115 @@ impl CkbBlake2bHasher {
 
 type Smt = SparseMerkleTree<CkbBlake2bHasher, H256, DefaultStore<H256>>;
 
-#[wasm_bindgen]
-pub fn ckb_blake2b_256(d: wasm_bindgen::JsValue) -> Uint8Array {
-    if d.is_string() {
-        let d = d.as_string().unwrap().as_bytes().to_vec();
+fn error(message: &str) -> JsValue {
+    js_sys::Error::new(message).into()
+}
 
-        let mut hasher = CkbBlake2bHasher::default();
-        hasher.update(&d);
-        Uint8Array::from(hasher.finish().as_slice())
-    } else if d.is_instance_of::<Uint8Array>() {
-        let mut hasher = CkbBlake2bHasher::default();
-        hasher.update(&Uint8Array::from(d).to_vec());
-        Uint8Array::from(hasher.finish().as_slice())
-    } else {
-        throw_str("unsupport type");
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_name = Uint8Array, extends = Uint8Array)]
+    type ByteSnapshot;
+
+    #[wasm_bindgen(constructor, js_class = "Uint8Array", catch)]
+    fn new(source: &JsValue) -> Result<ByteSnapshot, JsValue>;
+
+    #[wasm_bindgen(js_namespace = Array, js_name = isArray, catch)]
+    fn is_array(value: &JsValue) -> Result<bool, JsValue>;
+}
+
+fn bytes(value: &JsValue, expected: Option<u32>) -> Result<Uint8Array, JsValue> {
+    if !ArrayBuffer::is_view(value) || !value.is_instance_of::<Uint8Array>() {
+        return Err(error("Expected Uint8Array"));
     }
+    let len = length(value)?;
+    if expected.is_some_and(|n| len != n) {
+        return Err(error("Expected a 32-byte Uint8Array"));
+    }
+    if len as usize > isize::MAX as usize {
+        return Err(error("Uint8Array too large"));
+    }
+    // js-sys copies based on .length, which a caller can shadow. Only copy
+    // from an owned, fixed-length typed array with the actual byte count.
+    let snapshot: Uint8Array = ByteSnapshot::new(value)?.into();
+    if length(&snapshot)? != len {
+        return Err(error("Invalid Uint8Array length"));
+    }
+    Ok(snapshot)
+}
+
+fn u8a_to_h256(value: &JsValue) -> Result<H256, JsValue> {
+    let mut hash = [0; 32];
+    bytes(value, Some(32))?.copy_to(&mut hash);
+    Ok(hash.into())
+}
+
+fn byte_vec(value: &JsValue) -> Result<Vec<u8>, JsValue> {
+    let input = bytes(value, None)?;
+    let len = input.length() as usize;
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(len)
+        .map_err(|_| error("Uint8Array too large"))?;
+    result.resize(len, 0);
+    input.copy_to(&mut result);
+    Ok(result)
+}
+
+fn length(value: &JsValue) -> Result<u32, JsValue> {
+    let len = Reflect::get(value, &"length".into())?;
+    len.as_f64()
+        .filter(|n| *n == (*n as u32) as f64)
+        .map(|n| n as u32)
+        .ok_or_else(|| error("Invalid array length"))
+}
+
+fn array_item(array: &Object, index: u32) -> Result<JsValue, JsValue> {
+    // An inherited property must not fill a hole in a proof or leaf pair.
+    if Reflect::get_own_property_descriptor(array, &index.into())?.is_undefined() {
+        return Err(error("Expected a dense array"));
+    }
+    Reflect::get_u32(array, index)
+}
+
+// Validate each entry before growing the vector. A sparse JS array can have
+// a very large length even when it contains no elements.
+fn read_array<T>(
+    array: &Array,
+    parse: impl Fn(&JsValue) -> Result<T, JsValue>,
+) -> Result<Vec<T>, JsValue> {
+    if !is_array(array)? {
+        return Err(error("Expected an array"));
+    }
+    let len = length(array)?;
+    if (len as usize) > isize::MAX as usize / size_of::<T>() {
+        return Err(error("Array too large"));
+    }
+    let mut result = Vec::new();
+    for i in 0..len {
+        let entry = parse(&array_item(array, i)?)?;
+        result
+            .try_reserve(1)
+            .map_err(|_| error("Array too large"))?;
+        result.push(entry);
+    }
+    Ok(result)
+}
+
+#[wasm_bindgen]
+pub fn ckb_blake2b_256(d: JsValue) -> Result<Uint8Array, JsValue> {
+    let mut hasher = CkbBlake2bHasher::default();
+    if let Some(text) = d.as_string() {
+        hasher.update(text.as_bytes());
+    } else {
+        hasher.update(&byte_vec(&d)?);
+    }
+    Ok(Uint8Array::from(hasher.finish().as_slice()))
 }
 
 #[wasm_bindgen]
 #[derive(Default)]
 pub struct CkbSmt {
     smt: Smt,
-}
-
-fn u8a_to_h256(d: &Uint8Array) -> H256 {
-    let d: [u8; 32] = d.to_vec().try_into().unwrap();
-    d.into()
 }
 
 #[wasm_bindgen]
@@ -72,53 +155,51 @@ impl CkbSmt {
     }
 
     pub fn root(&self) -> Uint8Array {
-        let h = self.smt.root();
-        Uint8Array::from(h.as_slice())
+        Uint8Array::from(self.smt.root().as_slice())
     }
 
-    pub fn update(&mut self, key: &Uint8Array, val: &Uint8Array) {
-        if let Err(err) = self.smt.update(u8a_to_h256(key), u8a_to_h256(val)) {
-            throw_str(&format!(
-                "smt update failed, Err: {err:?}, : key: {key:?}, val: {val:?}"
-            ));
-        }
+    pub fn update(&mut self, key: &Uint8Array, val: &Uint8Array) -> Result<(), JsValue> {
+        self.smt
+            .update(u8a_to_h256(key)?, u8a_to_h256(val)?)
+            .map_err(|err| error(&err.to_string()))?;
+        Ok(())
     }
 
-    pub fn get_proof(&self, keys: Vec<Uint8Array>) -> Uint8Array {
-        let keys: Vec<H256> = keys.into_iter().map(|f| u8a_to_h256(&f)).collect();
-        let proof = match self.smt.merkle_proof(keys.clone()) {
-            Ok(p) => p,
-            Err(err) => throw_str(&format!(
-                "get smt proof failed, err: {:?}, keys: {:?}",
-                err, &keys
-            )),
-        };
-        let compile_proof = match proof.compile(keys.clone()) {
-            Ok(p) => p,
-            Err(err) => throw_str(&format!(
-                "get smt proof compile failed, err: {:?}, keys: {:?}",
-                err, &keys
-            )),
-        };
-
-        Uint8Array::from(compile_proof.0.as_slice())
+    pub fn get_proof(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array[]")] keys: &Array,
+    ) -> Result<Uint8Array, JsValue> {
+        let keys = read_array(keys, u8a_to_h256)?;
+        let proof = self
+            .smt
+            .merkle_proof(keys.clone())
+            .and_then(|proof| proof.compile(keys))
+            .map_err(|err| error(&err.to_string()))?;
+        Ok(Uint8Array::from(proof.0.as_slice()))
     }
 }
 
 #[wasm_bindgen]
-pub fn verify_proof(root: &Uint8Array, proof: &Uint8Array, leaves: Array) -> bool {
-    let compile_proof = CompiledMerkleProof(proof.to_vec());
-
-    let mut lv = Vec::<(H256, H256)>::with_capacity(leaves.length() as usize);
-    for x in leaves.iter() {
-        let pair = js_sys::Array::from(&x);
-        let k = Uint8Array::from(pair.get(0));
-        let v = Uint8Array::from(pair.get(1));
-        lv.push((u8a_to_h256(&k), u8a_to_h256(&v)));
-    }
-
-    match compile_proof.verify::<CkbBlake2bHasher>(&u8a_to_h256(root), lv) {
-        Ok(r) => r,
-        Err(err) => throw_str(&format!("verify proof failed: {err:?}")),
-    }
+pub fn verify_proof(
+    root: &Uint8Array,
+    proof: &Uint8Array,
+    leaves: &Array,
+) -> Result<bool, JsValue> {
+    let root = u8a_to_h256(root)?;
+    let proof = CompiledMerkleProof(byte_vec(proof)?);
+    let leaves = read_array(leaves, |pair| {
+        if !is_array(pair)? || length(pair)? != 2 {
+            return Err(error("Expected a [key, value] pair"));
+        }
+        let pair = pair
+            .dyn_ref::<Object>()
+            .ok_or_else(|| error("Invalid pair"))?;
+        Ok((
+            u8a_to_h256(&array_item(pair, 0)?)?,
+            u8a_to_h256(&array_item(pair, 1)?)?,
+        ))
+    })?;
+    proof
+        .verify::<CkbBlake2bHasher>(&root, leaves)
+        .map_err(|err| error(&err.to_string()))
 }
