@@ -1,6 +1,9 @@
 use sparse_merkle_tree::{
-    blake2b::Blake2bHasher, default_store::DefaultStore, error::Error, CompiledMerkleProof,
-    MerkleProof, SparseMerkleTree, H256,
+    blake2b::Blake2bHasher,
+    default_store::DefaultStore,
+    error::Error,
+    merge::{hash_base_node, merge as merge_values, MergeValue},
+    CompiledMerkleProof, MerkleProof, SparseMerkleTree, H256,
 };
 
 type SMT = SparseMerkleTree<Blake2bHasher, H256, DefaultStore<H256>>;
@@ -96,5 +99,96 @@ fn refuses_to_compile_duplicate_leaf_keys() {
             .compile(vec![key; 2])
             .unwrap_err(),
         Error::CorruptedProof
+    );
+}
+
+#[test]
+fn rejects_q_sibling_with_zero_bits_at_or_above_height() {
+    let leaf_key = key(1);
+    let value: H256 = [0xaa; 32].into();
+    let mut tree = SMT::default();
+    tree.update(leaf_key, value).unwrap();
+    let base_node = hash_base_node::<Blake2bHasher>(0, &leaf_key.parent_path(0), &value);
+
+    // Q at height 0 uses the real leaf's base node as a MergeWithZero sibling
+    // whose zero_bits claims the leaf bit at height 0 was folded. A sibling
+    // at height 0 cannot have zero_bits at or above height 0.
+    let mut forged = vec![0x4c, 0x51, 0x00];
+    forged.extend_from_slice(base_node.as_slice());
+    forged.extend_from_slice(leaf_key.as_slice());
+    forged.push(0x4f);
+    forged.push(0xff);
+    assert!(leaf_key.get_bit(0));
+    assert_eq!(
+        CompiledMerkleProof(forged)
+            .verify::<Blake2bHasher>(tree.root(), vec![(leaf_key, H256::zero())]),
+        Err(Error::CorruptedProof)
+    );
+}
+
+#[test]
+fn rejects_q_sibling_with_invalid_zero_count_after_wraparound() {
+    let left = key(1);
+    let right = key(2);
+    let left_value: H256 = [0xaa; 32].into();
+    let right_value: H256 = [0xbb; 32].into();
+    let mut tree = SMT::default();
+    tree.update(left, left_value).unwrap();
+    tree.update(right, right_value).unwrap();
+
+    // The honest compiled proof reaches the root through this MergeWithZero:
+    // base height 2, zero_bits 0, zero_count 254.
+    let left_node = merge_values::<Blake2bHasher>(
+        0,
+        &left.parent_path(0),
+        &MergeValue::zero(),
+        &MergeValue::from_h256(left_value),
+    );
+    let right_node = merge_values::<Blake2bHasher>(
+        0,
+        &right.parent_path(0),
+        &MergeValue::from_h256(right_value),
+        &MergeValue::zero(),
+    );
+    let merged = merge_values::<Blake2bHasher>(1, &left.parent_path(1), &left_node, &right_node);
+    let base_node =
+        hash_base_node::<Blake2bHasher>(2, &left.parent_path(2), &merged.hash::<Blake2bHasher>());
+
+    // Q at height 0 supplies zero_count 254: it wraps back to 254 after the
+    // remaining 255 zero merges, while zero_bits is zero and passes the
+    // height bit check. The count is not in [1, height].
+    let mut forged = vec![0x4c, 0x51, 0xfe];
+    forged.extend_from_slice(base_node.as_slice());
+    forged.extend_from_slice(&[0u8; 32]);
+    forged.push(0x4f);
+    forged.push(0xff);
+    assert_eq!(
+        CompiledMerkleProof(forged)
+            .verify::<Blake2bHasher>(tree.root(), vec![(left, H256::zero())]),
+        Err(Error::CorruptedProof)
+    );
+}
+
+#[test]
+fn rejects_q_sibling_with_high_zero_bits_and_valid_zero_count() {
+    let leaf_key = key(0xaa);
+    let value: H256 = [0xbb; 32].into();
+    let mut tree = SMT::default();
+    tree.update(leaf_key, value).unwrap();
+    let base_node = hash_base_node::<Blake2bHasher>(0, &leaf_key.parent_path(0), &value);
+
+    // At height 1 zero_count 1 is valid, but zero_bits has bits at or above
+    // height 1. Both conditions are required to reject the forged sibling.
+    let mut forged = vec![0x4c, 0x4f, 0x01, 0x51, 0x01];
+    forged.extend_from_slice(base_node.as_slice());
+    forged.extend_from_slice(leaf_key.as_slice());
+    forged.push(0x4f);
+    forged.push(0xfe);
+    assert!(!leaf_key.get_bit(0));
+    assert!(leaf_key.get_bit(1));
+    assert_eq!(
+        CompiledMerkleProof(forged)
+            .verify::<Blake2bHasher>(tree.root(), vec![(leaf_key, H256::zero())]),
+        Err(Error::CorruptedProof)
     );
 }
