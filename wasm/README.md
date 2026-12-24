@@ -26,5 +26,11 @@ The demo page does not include a UI. Instead, it automatically runs SMT-related 
 
 ## Usage
 
+Keys, values and roots must be 32-byte `Uint8Array` instances. Pass a dense
+array of distinct keys to `get_proof`. For `verify_proof`, pass the proof as
+a `Uint8Array` and the leaves as an array of `[key, value]` pairs with distinct
+keys. Invalid inputs throw a JavaScript error. A well-formed proof that
+computes a different root returns `false`.
+
 * **Contract test example**: See line 48 in `tests/tests/smt-ckb.test.ts`
 * **Web example**: See line 12 in `examples/index.html`
