@@ -75,6 +75,20 @@ fn accepts_opposite_side_merge_at_height_one() {
 }
 
 #[test]
+fn rejects_duplicate_keys_before_proof_generation() {
+    let tree = SMT::default();
+    for keys in [
+        vec![key(0); 2],
+        vec![key(1), key(2), key(1)],
+        vec![key(0); 258],
+    ] {
+        assert_eq!(tree.merkle_proof(keys), Err(Error::CorruptedProof));
+    }
+    assert_eq!(tree.merkle_proof(vec![]), Err(Error::EmptyKeys));
+    assert!(tree.merkle_proof(vec![key(1), key(0)]).is_ok());
+}
+
+#[test]
 fn rejects_duplicate_leaf_keys() {
     let leaf = (key(0), [0xaa; 32].into());
     let leaves = vec![leaf, leaf];
