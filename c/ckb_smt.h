@@ -264,33 +264,18 @@ void smt_state_init(smt_state_t *state, smt_pair_t *buffer, uint32_t capacity) {
 
 int smt_state_insert(smt_state_t *state, const uint8_t *key,
                      const uint8_t *value) {
-  if (state->len < state->capacity) {
-    /* shortcut, append at end */
-    _smt_fast_memcpy(state->pairs[state->len].key, key, SMT_KEY_BYTES);
-    _smt_fast_memcpy(state->pairs[state->len].value, value, SMT_KEY_BYTES);
-    state->len++;
-    return 0;
-  }
-
-  /* Find a matched key and overwritten it */
-  int32_t i = state->len - 1;
-  for (; i >= 0; i--) {
-    if (memcmp(key, state->pairs[i].key, SMT_KEY_BYTES) == 0) {
-      break;
-    }
-  }
-
-  if (i < 0) {
+  if (state->len >= state->capacity) {
     return ERROR_INSUFFICIENT_CAPACITY;
   }
-
-  _smt_fast_memcpy(state->pairs[i].value, value, SMT_VALUE_BYTES);
+  _smt_fast_memcpy(state->pairs[state->len].key, key, SMT_KEY_BYTES);
+  _smt_fast_memcpy(state->pairs[state->len].value, value, SMT_VALUE_BYTES);
+  state->len++;
   return 0;
 }
 
 int smt_state_fetch(smt_state_t *state, const uint8_t *key, uint8_t *value) {
-  int32_t i = state->len - 1;
-  for (; i >= 0; i--) {
+  for (uint32_t i = state->len; i > 0;) {
+    --i;
     if (memcmp(key, state->pairs[i].key, SMT_KEY_BYTES) == 0) {
       _smt_fast_memcpy(value, state->pairs[i].value, SMT_VALUE_BYTES);
       return 0;
@@ -309,28 +294,42 @@ int _smt_pair_cmp(const void *a, const void *b) {
       return cmp_result;
     }
   }
-  return pa->order - pb->order;
+  return (pa->order > pb->order) - (pa->order < pb->order);
 }
 
-void smt_state_normalize(smt_state_t *state) {
+static void _smt_state_sort(smt_state_t *state) {
+  if (state->len < 2) {
+    return;
+  }
   for (uint32_t i = 0; i < state->len; i++) {
     state->pairs[i].order = state->len - i;
   }
   qsort(state->pairs, state->len, sizeof(smt_pair_t), _smt_pair_cmp);
-  /* Remove duplicate ones */
-  int32_t sorted = 0, next = 0;
-  while (next < (int32_t)state->len) {
-    int32_t item_index = next++;
-    while (next < (int32_t)state->len &&
-           memcmp(state->pairs[item_index].key, state->pairs[next].key,
-                  SMT_KEY_BYTES) == 0) {
-      next++;
+}
+
+/* Proof leaves must be unique. Keep all entries on error so a caller
+ * ignoring the result cannot verify a silently reduced set of leaves. */
+int smt_state_normalize(smt_state_t *state) {
+  _smt_state_sort(state);
+  for (uint32_t i = 1; i < state->len; i++) {
+    if (memcmp(state->pairs[i - 1].key, state->pairs[i].key, SMT_KEY_BYTES) == 0) {
+      return ERROR_INVALID_PROOF;
     }
-    if (item_index != sorted) {
-      _smt_fast_memcpy(state->pairs[sorted].key, state->pairs[item_index].key,
-             SMT_KEY_BYTES);
-      _smt_fast_memcpy(state->pairs[sorted].value, state->pairs[item_index].value,
-             SMT_VALUE_BYTES);
+  }
+  return 0;
+}
+
+/* Explicit last-write-wins normalization for batches of updates only. */
+void smt_state_normalize_updates(smt_state_t *state) {
+  _smt_state_sort(state);
+  uint32_t sorted = 0;
+  for (uint32_t i = 0; i < state->len; i++) {
+    if (sorted && memcmp(state->pairs[sorted - 1].key, state->pairs[i].key,
+                         SMT_KEY_BYTES) == 0) {
+      continue;
+    }
+    if (sorted != i) {
+      state->pairs[sorted] = state->pairs[i];
     }
     sorted++;
   }
@@ -554,7 +553,7 @@ int smt_calculate_root(uint8_t *buffer, const smt_state_t *pairs,
         if (stack_top == 0) {
           return ERROR_INVALID_STACK;
         }
-        if (proof_index + 32 > proof_length) {
+        if (proof_length - proof_index < 32) {
           return ERROR_INVALID_PROOF;
         }
         _smt_merge_value_t sibling_node;
@@ -586,7 +585,7 @@ int smt_calculate_root(uint8_t *buffer, const smt_state_t *pairs,
         if (stack_top == 0) {
           return ERROR_INVALID_STACK;
         }
-        if (proof_index + 65 > proof_length) {
+        if (proof_length - proof_index < 65) {
           return ERROR_INVALID_PROOF;
         }
         _smt_merge_value_t sibling_node;

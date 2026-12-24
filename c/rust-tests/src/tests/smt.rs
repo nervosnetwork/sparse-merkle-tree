@@ -8,6 +8,7 @@ use sparse_merkle_tree::blake2b::{Blake2b, Blake2bBuilder};
 use sparse_merkle_tree::traits::Hasher;
 use sparse_merkle_tree::{default_store::DefaultStore, SparseMerkleTree, H256};
 use std::collections::HashMap;
+use std::convert::TryFrom;
 use std::fs;
 
 #[link(name = "dl-c-impl", kind = "static")]
@@ -15,29 +16,31 @@ extern "C" {
     fn smt_state_new(capacity: u32) -> *mut c_void;
     fn smt_state_len(state: *mut c_void) -> u32;
 
-    fn smt_state_insert(state: *mut c_void, key: *const u8, value: *const u8) -> isize;
-    fn smt_state_fetch(state: *mut c_void, key: *const u8, value: *mut u8) -> isize;
-    fn smt_state_normalize(state: *mut c_void);
+    fn smt_state_insert(state: *mut c_void, key: *const u8, value: *const u8) -> i32;
+    fn smt_state_fetch(state: *mut c_void, key: *const u8, value: *mut u8) -> i32;
+    fn smt_state_normalize(state: *mut c_void) -> i32;
+    fn smt_state_normalize_updates(state: *mut c_void);
+    fn smt_state_free(state: *mut c_void);
     #[allow(dead_code)]
     fn smt_calculate_root(
         buffer: *mut u8,
         state: *const c_void,
         proof: *const u8,
         proof_length: u32,
-    ) -> isize;
+    ) -> i32;
     fn smt_verify(
         hash: *const u8,
         state: *const c_void,
         proof: *const u8,
         proof_length: u32,
-    ) -> isize;
+    ) -> i32;
 }
 
 pub struct SmtCImpl {
     state_ptr: *mut c_void,
 }
 
-fn ffi_smt_result<T>(value: T, code: isize) -> Result<T, isize> {
+fn ffi_smt_result<T>(value: T, code: i32) -> Result<T, i32> {
     if code == 0 {
         Ok(value)
     } else {
@@ -45,7 +48,7 @@ fn ffi_smt_result<T>(value: T, code: isize) -> Result<T, isize> {
     }
 }
 
-fn ffi_assert_slice_len(slice: &[u8], expected_len: usize) -> Result<(), isize> {
+fn ffi_assert_slice_len(slice: &[u8], expected_len: usize) -> Result<(), i32> {
     if slice.len() == expected_len {
         Ok(())
     } else {
@@ -53,9 +56,16 @@ fn ffi_assert_slice_len(slice: &[u8], expected_len: usize) -> Result<(), isize> 
     }
 }
 
+impl Drop for SmtCImpl {
+    fn drop(&mut self) {
+        unsafe { smt_state_free(self.state_ptr) }
+    }
+}
+
 impl SmtCImpl {
     pub fn new(capacity: u32) -> SmtCImpl {
         let state_ptr = unsafe { smt_state_new(capacity) };
+        assert!(!state_ptr.is_null());
         SmtCImpl { state_ptr }
     }
 
@@ -63,48 +73,50 @@ impl SmtCImpl {
         unsafe { smt_state_len(self.state_ptr) }
     }
 
-    pub fn insert(&mut self, key: &[u8], value: &[u8]) -> Result<(), isize> {
+    pub fn insert(&mut self, key: &[u8], value: &[u8]) -> Result<(), i32> {
         ffi_assert_slice_len(key, 32)?;
         ffi_assert_slice_len(value, 32)?;
         let code = unsafe { smt_state_insert(self.state_ptr, key.as_ptr(), value.as_ptr()) };
         ffi_smt_result((), code)
     }
 
-    pub fn fetch(&self, key: &[u8]) -> Result<[u8; 32], isize> {
+    pub fn fetch(&self, key: &[u8]) -> Result<[u8; 32], i32> {
         ffi_assert_slice_len(key, 32)?;
         let mut value = [0u8; 32];
         let code = unsafe { smt_state_fetch(self.state_ptr, key.as_ptr(), value.as_mut_ptr()) };
         ffi_smt_result(value, code)
     }
 
-    pub fn normalize(&mut self) {
-        unsafe {
-            smt_state_normalize(self.state_ptr);
-        }
+    pub fn normalize(&mut self) -> Result<(), i32> {
+        ffi_smt_result((), unsafe { smt_state_normalize(self.state_ptr) })
+    }
+
+    pub fn normalize_updates(&mut self) {
+        unsafe { smt_state_normalize_updates(self.state_ptr) }
     }
 
     #[allow(dead_code)]
-    pub fn calculate_root(&self, proof: &[u8]) -> Result<[u8; 32], isize> {
+    pub fn calculate_root(&self, proof: &[u8]) -> Result<[u8; 32], i32> {
         let mut hash = [0u8; 32];
         let code = unsafe {
             smt_calculate_root(
                 hash.as_mut_ptr(),
                 self.state_ptr,
                 proof.as_ptr(),
-                proof.len() as u32,
+                u32::try_from(proof.len()).map_err(|_| 84)?,
             )
         };
         ffi_smt_result(hash, code)
     }
 
-    pub fn verify(&self, root: &[u8], proof: &[u8]) -> Result<(), isize> {
+    pub fn verify(&self, root: &[u8], proof: &[u8]) -> Result<(), i32> {
         ffi_assert_slice_len(root, 32)?;
         let code = unsafe {
             smt_verify(
                 root.as_ptr(),
                 self.state_ptr,
                 proof.as_ptr(),
-                proof.len() as u32,
+                u32::try_from(proof.len()).map_err(|_| 84)?,
             )
         };
         ffi_smt_result((), code)
@@ -233,7 +245,43 @@ fn test_c_rejects_duplicate_leaf_keys() {
 }
 
 #[test]
-fn test_normalize() {
+fn test_strict_normalization() {
+    let k = [1; 32];
+    for value in [k, [2; 32]] {
+        let mut state = SmtCImpl::new(3);
+        state.insert(&k, &k).unwrap();
+        state.insert(&[3; 32], &k).unwrap();
+        state.insert(&k, &value).unwrap();
+        assert_eq!(state.normalize(), Err(84));
+        assert_eq!(state.len(), 3);
+        assert_eq!(state.calculate_root(&[0x4c, 0x4f, 0]), Err(84));
+    }
+    let mut full = SmtCImpl::new(1);
+    full.insert(&k, &k).unwrap();
+    assert_eq!(full.insert(&k, &[2; 32]), Err(80));
+    assert_eq!(full.fetch(&k), Ok(k));
+    let mut empty = SmtCImpl::new(0);
+    empty.normalize().unwrap();
+    assert_eq!(empty.insert(&k, &k), Err(80));
+}
+
+#[test]
+fn test_truncated_sibling_payloads() {
+    let mut state = SmtCImpl::new(1);
+    state.insert(&[1; 32], &[2; 32]).unwrap();
+    for (op, size) in [(0x50, 32), (0x51, 65)] {
+        let mut proof = vec![0x4c, op];
+        proof.resize(2 + size, 1);
+        for len in 2..proof.len() {
+            assert_eq!(state.calculate_root(&proof[..len]), Err(84));
+        }
+        proof.extend_from_slice(&[0x4f, 255]);
+        assert!(state.calculate_root(&proof).is_ok());
+    }
+}
+
+#[test]
+fn test_normalize_updates() {
     // pushed key = 7, value = 1
     // pushed key = 1, value = 1
     // pushed key = 1, value = 2
@@ -257,7 +305,7 @@ fn test_normalize() {
         smt_state.insert(&h256_by_u8(*k), &h256_by_u8(*v)).unwrap();
     }
     assert_eq!(smt_state.len() as usize, data_set.len());
-    smt_state.normalize();
+    smt_state.normalize_updates();
     assert_eq!(smt_state.len(), 5);
     for (k, v) in &[(0, 2), (1, 2), (2, 2), (6, 1), (7, 1)] {
         assert_eq!(smt_state.fetch(&h256_by_u8(*k)).unwrap(), h256_by_u8(*v));
@@ -265,7 +313,7 @@ fn test_normalize() {
 }
 
 #[test]
-fn test_normalize_random() {
+fn test_normalize_updates_random() {
     let mut rng = rand::thread_rng();
     for pair_size in vec![1, 2, 100, 256, 512, 1024, 2048] {
         for _ in 0..4 {
@@ -280,7 +328,7 @@ fn test_normalize_random() {
                     .unwrap();
             }
             assert_eq!(smt_state.len(), pair_size);
-            smt_state.normalize();
+            smt_state.normalize_updates();
             assert_eq!(smt_state.len() as usize, final_map.len());
             for (key, value) in &final_map {
                 let byte32_value = smt_state.fetch(&h256_by_u8(*key)).unwrap();
@@ -324,7 +372,7 @@ fn run_test_case(case: Case) -> AnyResult<()> {
             let fetched_value = smt_state.fetch(key).unwrap();
             assert_eq!(value, &fetched_value);
         }
-        smt_state.normalize();
+        smt_state.normalize().unwrap();
         for (key, value) in &leaves {
             let fetched_value = smt_state.fetch(key).unwrap();
             assert_eq!(value, &fetched_value);
@@ -353,19 +401,10 @@ fn test_smt_c_verify1() {
     let proof = hex2bin(
         "4c4fff51ff322de8a89fe589987f97220cfcb6820bd798b31a0b56ffea221093d35f909e580b00000000000000000000000000000000000000000000000000000000000000".to_owned());
 
-    unsafe {
-        let changes = smt_state_new(32);
-        smt_state_insert(changes, key.as_ptr(), value.as_ptr());
-        smt_state_normalize(changes);
-
-        let verify_ref = smt_verify(
-            root_hash.as_ptr(),
-            changes,
-            proof.as_ptr(),
-            proof.len() as u32,
-        );
-        assert_eq!(0, verify_ref);
-    }
+    let mut changes = SmtCImpl::new(32);
+    changes.insert(&key, &value).unwrap();
+    changes.normalize().unwrap();
+    changes.verify(&root_hash, &proof).unwrap();
 }
 
 #[test]
@@ -379,19 +418,10 @@ fn test_smt_c_verify2() {
     let proof = hex2bin(
         "4c4fff51fa8aaa2aece17b92ec3f202a40a09f7286522bae1e5581a2a49195ab6781b1b8090000000000000000000000000000000000000000000000000000000000000000".to_owned());
 
-    unsafe {
-        let changes = smt_state_new(32);
-        smt_state_insert(changes, key.as_ptr(), value.as_ptr());
-        smt_state_normalize(changes);
-
-        let verify_ref = smt_verify(
-            root_hash.as_ptr(),
-            changes,
-            proof.as_ptr(),
-            proof.len() as u32,
-        );
-        assert_eq!(0, verify_ref);
-    }
+    let mut changes = SmtCImpl::new(32);
+    changes.insert(&key, &value).unwrap();
+    changes.normalize().unwrap();
+    changes.verify(&root_hash, &proof).unwrap();
 }
 
 // FIXME: uncomment this later
@@ -433,7 +463,7 @@ proptest! {
             let compiled_proof_bin: Vec<u8> = compiled_proof.into();
             let mut smt_state = SmtCImpl::new(8);
             smt_state.insert(key.as_slice(), value.as_slice()).unwrap();
-            smt_state.normalize();
+            smt_state.normalize().unwrap();
             smt_state
                 .verify(tree.root().as_slice(), &compiled_proof_bin)
                 .expect("verify with c");
