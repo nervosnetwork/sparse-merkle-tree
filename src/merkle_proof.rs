@@ -1,6 +1,6 @@
 use crate::{
     error::{Error, Result},
-    merge::{merge, MergeValue},
+    merge::{hash_base_node, merge, MergeValue},
     traits::Hasher,
     vec::Vec,
     H256, MAX_STACK_SIZE,
@@ -73,75 +73,66 @@ impl MerkleProof {
         let mut merkle_path_index = 0;
         while leaf_index < leaves_keys.len() {
             let leaf_key = leaves_keys[leaf_index];
-            let fork_height = if leaf_index + 1 < leaves_keys.len() {
+            let is_last = leaf_index + 1 >= leaves_keys.len();
+            let fork_height = if !is_last {
                 leaf_key.fork_height(&leaves_keys[leaf_index + 1])
             } else {
                 u8::MAX
             };
+            let limit: u16 = if is_last { 256 } else { fork_height as u16 };
+            let bitmap = &leaves_bitmap[leaf_index];
             proof.push(0x4C);
-            let mut zero_count = 0u16;
-            for height in 0..=fork_height {
-                if height == fork_height && leaf_index + 1 < leaves_keys.len() {
-                    // If it's not final round, we don't need to merge to root (height=255)
-                    break;
-                }
-                let (op_code_opt, sibling_data_opt): (_, Option<Vec<u8>>) =
-                    if stack_top > 0 && stack_fork_height[stack_top - 1] == height {
-                        stack_top -= 1;
-                        (Some(0x48), None)
-                    } else if leaves_bitmap[leaf_index].get_bit(height) {
-                        if merkle_path_index >= merkle_path.len() {
-                            return Err(Error::CorruptedProof);
-                        }
-                        let node = &merkle_path[merkle_path_index];
-                        merkle_path_index += 1;
-                        match node {
-                            MergeValue::Value(v) => (Some(0x50), Some(v.as_slice().to_vec())),
-                            MergeValue::MergeWithZero {
-                                base_node,
-                                zero_bits,
-                                zero_count,
-                            } => {
-                                let mut buffer = crate::vec![*zero_count];
-                                buffer.extend_from_slice(base_node.as_slice());
-                                buffer.extend_from_slice(zero_bits.as_slice());
-                                (Some(0x51), Some(buffer))
-                            }
-                            #[cfg(feature = "trie")]
-                            _ => unreachable!(),
-                        }
+            let mut height = 0u16;
+            while height < limit {
+                let stack_h =
+                    if stack_top > 0 && (stack_fork_height[stack_top - 1] as u16) >= height {
+                        stack_fork_height[stack_top - 1] as u16
                     } else {
-                        zero_count += 1;
-                        if zero_count > 256 {
-                            return Err(Error::CorruptedProof);
-                        }
-                        (None, None)
+                        256
                     };
-                if let Some(op_code) = op_code_opt {
-                    if zero_count > 0 {
-                        let n = if zero_count == 256 {
-                            0
-                        } else {
-                            zero_count as u8
-                        };
-                        proof.push(0x4F);
-                        proof.push(n);
-                        zero_count = 0;
+                let next_bit = bitmap
+                    .next_set_bit(height as u8)
+                    .map(|b| b as u16)
+                    .unwrap_or(256);
+                let next_h = limit.min(stack_h).min(next_bit);
+                if next_h > height {
+                    proof.push(0x4F);
+                    // A run of 256 zeros encodes as 0u8.
+                    proof.push((next_h - height) as u8);
+                    height = next_h;
+                    if height == limit {
+                        break;
                     }
-                    proof.push(op_code);
                 }
-                if let Some(data) = sibling_data_opt {
-                    proof.extend(&data);
-                }
-            }
-            if zero_count > 0 {
-                let n = if zero_count == 256 {
-                    0
+                if stack_h == height {
+                    stack_top -= 1;
+                    proof.push(0x48);
                 } else {
-                    zero_count as u8
-                };
-                proof.push(0x4F);
-                proof.push(n);
+                    if merkle_path_index >= merkle_path.len() {
+                        return Err(Error::CorruptedProof);
+                    }
+                    let node = &merkle_path[merkle_path_index];
+                    merkle_path_index += 1;
+                    match node {
+                        MergeValue::Value(v) => {
+                            proof.push(0x50);
+                            proof.extend_from_slice(v.as_slice());
+                        }
+                        MergeValue::MergeWithZero {
+                            base_node,
+                            zero_bits,
+                            zero_count,
+                        } => {
+                            proof.push(0x51);
+                            proof.push(*zero_count);
+                            proof.extend_from_slice(base_node.as_slice());
+                            proof.extend_from_slice(zero_bits.as_slice());
+                        }
+                        #[cfg(feature = "trie")]
+                        _ => unreachable!(),
+                    }
+                }
+                height += 1;
             }
             debug_assert!(stack_top < MAX_STACK_SIZE);
             stack_fork_height[stack_top] = fork_height;
@@ -370,7 +361,7 @@ impl CompiledMerkleProof {
                     let n = self.0[program_index];
                     program_index += 1;
                     let zero_count: u16 = if n == 0 { 256 } else { n as u16 };
-                    let (base_height, key, mut value) = stack.pop().unwrap();
+                    let (base_height, key, value) = stack.pop().unwrap();
                     if base_height > 255 {
                         return Err(Error::CorruptedProof);
                     }
@@ -379,22 +370,41 @@ impl CompiledMerkleProof {
                         height: base_height as u8,
                         n,
                     })?;
-                    let mut parent_key = key;
-                    let mut height_u16 = base_height;
-                    for idx in 0..zero_count {
-                        if base_height + idx > 255 {
-                            return Err(Error::CorruptedProof);
-                        }
-                        height_u16 = base_height + idx;
-                        let height = height_u16 as u8;
-                        parent_key = key.parent_path(height);
-                        value = if key.get_bit(height) {
-                            merge::<H>(height, &parent_key, &MergeValue::zero(), &value)
-                        } else {
-                            merge::<H>(height, &parent_key, &value, &MergeValue::zero())
-                        };
+                    if base_height + zero_count > 256 {
+                        return Err(Error::CorruptedProof);
                     }
-                    stack.push((height_u16 + 1, parent_key, value));
+                    let end_height = (base_height + zero_count - 1) as u8;
+                    let parent_key = key.parent_path(end_height);
+                    let merged = match value {
+                        MergeValue::Value(v) if v.is_zero() => MergeValue::zero(),
+                        MergeValue::Value(v) => {
+                            let first_h = base_height as u8;
+                            let base_node =
+                                hash_base_node::<H>(first_h, &key.parent_path(first_h), &v);
+                            let mut zero_bits = H256::zero();
+                            zero_bits.or_bit_range(&key, first_h, zero_count);
+                            MergeValue::MergeWithZero {
+                                base_node,
+                                zero_bits,
+                                zero_count: zero_count as u8,
+                            }
+                        }
+                        MergeValue::MergeWithZero {
+                            base_node,
+                            mut zero_bits,
+                            zero_count: prev_zero_count,
+                        } => {
+                            zero_bits.or_bit_range(&key, base_height as u8, zero_count);
+                            MergeValue::MergeWithZero {
+                                base_node,
+                                zero_bits,
+                                zero_count: prev_zero_count.wrapping_add(zero_count as u8),
+                            }
+                        }
+                        #[cfg(feature = "trie")]
+                        MergeValue::ShortCut { .. } => unreachable!(),
+                    };
+                    stack.push((base_height + zero_count, parent_key, merged));
                 }
                 _ => return Err(Error::InvalidCode(code)),
             }

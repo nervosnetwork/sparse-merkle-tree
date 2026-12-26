@@ -388,6 +388,45 @@ proptest! {
     }
 
     #[test]
+    fn test_h256_fork_height(a: [u8; 32], b: [u8; 32]) {
+        let a: H256 = a.into();
+        let b: H256 = b.into();
+        let expected = (0..=u8::MAX)
+            .rev()
+            .find(|&h| a.get_bit(h) != b.get_bit(h))
+            .unwrap_or(0);
+        assert_eq!(a.fork_height(&b), expected);
+        assert_eq!(a.fork_height(&a), 0);
+    }
+
+    #[test]
+    fn test_h256_next_set_bit(bytes: [u8; 32], from: u8) {
+        let h: H256 = bytes.into();
+        let expected = (from..=u8::MAX).find(|&i| h.get_bit(i));
+        assert_eq!(h.next_set_bit(from), expected);
+        assert_eq!(H256::zero().next_set_bit(from), None);
+    }
+
+    #[test]
+    fn test_h256_or_bit_range(dst: [u8; 32], src: [u8; 32], start: u8, count_raw: u16) {
+        let max_count = 256u16 - start as u16;
+        let count = count_raw % (max_count + 1);
+        let src: H256 = src.into();
+        let mut actual: H256 = dst.into();
+        let mut expected: H256 = dst.into();
+        actual.or_bit_range(&src, start, count);
+        for i in (start as u16)..(start as u16 + count) {
+            if src.get_bit(i as u8) {
+                expected.set_bit(i as u8);
+            }
+        }
+        assert_eq!(actual, expected);
+        let mut full = H256::zero();
+        full.or_bit_range(&src, 0, 256);
+        assert_eq!(full, src);
+    }
+
+    #[test]
     fn test_random_update(key: [u8; 32], value: [u8;32]) {
         test_update(key.into(), value.into());
     }
