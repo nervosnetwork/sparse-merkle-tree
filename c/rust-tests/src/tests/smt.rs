@@ -233,6 +233,98 @@ fn test_c_rejects_duplicate_leaf_keys() {
 }
 
 #[test]
+fn test_c_rejects_q_zero_bits_at_height() {
+    use sparse_merkle_tree::merge::hash_base_node;
+
+    let mut key_bytes = [0u8; 32];
+    key_bytes[0] = 1;
+    let key: H256 = key_bytes.into();
+    let value: H256 = [0xaa; 32].into();
+    let tree = new_ckb_smt(vec![(key, value)]);
+    let base_node = hash_base_node::<CkbBlake2bHasher>(0, &key.parent_path(0), &value);
+
+    let mut forged = vec![0x4c, 0x51, 0x00];
+    forged.extend_from_slice(base_node.as_slice());
+    forged.extend_from_slice(key.as_slice());
+    forged.push(0x4f);
+    forged.push(0xff);
+
+    let mut state = SmtCImpl::new(1);
+    state.insert(key.as_slice(), &[0u8; 32]).unwrap();
+    assert_eq!(state.verify(tree.root().as_slice(), &forged), Err(84));
+}
+
+#[test]
+fn test_c_rejects_q_invalid_zero_count() {
+    use sparse_merkle_tree::merge::{hash_base_node, merge, MergeValue};
+
+    let k1 = H256::from({
+        let mut bytes = [0u8; 32];
+        bytes[0] = 1;
+        bytes
+    });
+    let k2 = H256::from({
+        let mut bytes = [0u8; 32];
+        bytes[0] = 2;
+        bytes
+    });
+    let v1: H256 = [0xaa; 32].into();
+    let v2: H256 = [0xbb; 32].into();
+    let tree = new_ckb_smt(vec![(k1, v1), (k2, v2)]);
+
+    let left_node = merge::<CkbBlake2bHasher>(
+        0,
+        &k1.parent_path(0),
+        &MergeValue::zero(),
+        &MergeValue::from_h256(v1),
+    );
+    let right_node = merge::<CkbBlake2bHasher>(
+        0,
+        &k2.parent_path(0),
+        &MergeValue::from_h256(v2),
+        &MergeValue::zero(),
+    );
+    let merged = merge::<CkbBlake2bHasher>(1, &k1.parent_path(1), &left_node, &right_node);
+    let base_node = hash_base_node::<CkbBlake2bHasher>(
+        2,
+        &k1.parent_path(2),
+        &merged.hash::<CkbBlake2bHasher>(),
+    );
+
+    let mut forged = vec![0x4c, 0x51, 0xfe];
+    forged.extend_from_slice(base_node.as_slice());
+    forged.extend_from_slice(&[0u8; 32]);
+    forged.push(0x4f);
+    forged.push(0xff);
+
+    let mut state = SmtCImpl::new(1);
+    state.insert(k1.as_slice(), &[0u8; 32]).unwrap();
+    assert_eq!(state.verify(tree.root().as_slice(), &forged), Err(84));
+}
+
+#[test]
+fn test_c_rejects_q_high_zero_bits_with_valid_zero_count() {
+    use sparse_merkle_tree::merge::hash_base_node;
+
+    let mut key_bytes = [0u8; 32];
+    key_bytes[0] = 0xaa;
+    let key: H256 = key_bytes.into();
+    let value: H256 = [0xbb; 32].into();
+    let tree = new_ckb_smt(vec![(key, value)]);
+    let base_node = hash_base_node::<CkbBlake2bHasher>(0, &key.parent_path(0), &value);
+
+    let mut forged = vec![0x4c, 0x4f, 0x01, 0x51, 0x01];
+    forged.extend_from_slice(base_node.as_slice());
+    forged.extend_from_slice(key.as_slice());
+    forged.push(0x4f);
+    forged.push(0xfe);
+
+    let mut state = SmtCImpl::new(1);
+    state.insert(key.as_slice(), &[0u8; 32]).unwrap();
+    assert_eq!(state.verify(tree.root().as_slice(), &forged), Err(84));
+}
+
+#[test]
 fn test_normalize() {
     // pushed key = 7, value = 1
     // pushed key = 1, value = 1

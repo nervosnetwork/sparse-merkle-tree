@@ -602,6 +602,15 @@ int smt_calculate_root(uint8_t *buffer, const smt_state_t *pairs,
         if (height > 255) {
           return ERROR_INVALID_PROOF;
         }
+        if (sibling_node.zero_count == 0 ||
+            sibling_node.zero_count > (uint16_t)height) {
+          return ERROR_INVALID_PROOF;
+        }
+        for (uint16_t bit = height; bit < 256; bit++) {
+          if (_smt_get_bit(sibling_node.zero_bits, bit)) {
+            return ERROR_INVALID_PROOF;
+          }
+        }
         uint8_t parent_key[SMT_KEY_BYTES];
         _smt_fast_memcpy(parent_key, key, SMT_KEY_BYTES);
         _smt_parent_path(parent_key, height);

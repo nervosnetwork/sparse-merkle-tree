@@ -302,6 +302,14 @@ impl CompiledMerkleProof {
                         return Err(Error::CorruptedProof);
                     }
                     let height = height_u16 as u8;
+                    if zero_count == 0 || zero_count > height {
+                        return Err(Error::CorruptedProof);
+                    }
+                    for bit in height..=u8::MAX {
+                        if zero_bits.get_bit(bit) {
+                            return Err(Error::CorruptedProof);
+                        }
+                    }
                     let parent_key = key.parent_path(height);
                     callback(OpCodeContext::Q {
                         key: &key,
