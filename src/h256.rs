@@ -1,4 +1,5 @@
 use core::cmp::Ordering;
+use core::convert::TryInto;
 
 /// Represent 256 bits
 #[derive(Eq, PartialEq, Debug, Default, Hash, Clone, Copy)]
@@ -6,6 +7,12 @@ pub struct H256([u8; 32]);
 
 const ZERO: H256 = H256([0u8; 32]);
 const BYTE_SIZE: u8 = 8;
+
+#[inline]
+fn read_u64(bytes: &[u8; 32], word: usize) -> u64 {
+    let offset = word * 8;
+    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+}
 
 impl H256 {
     pub const fn zero() -> Self {
@@ -49,13 +56,56 @@ impl H256 {
 
     /// Treat H256 as a path in a tree
     /// fork height is the number of common bits(from heigher to lower: 255..=0) of two H256
+    #[inline]
     pub fn fork_height(&self, key: &H256) -> u8 {
-        for h in (0..=u8::MAX).rev() {
-            if self.get_bit(h) != key.get_bit(h) {
-                return h;
+        for word in (0..4).rev() {
+            let diff = read_u64(&self.0, word) ^ read_u64(&key.0, word);
+            if diff != 0 {
+                return (word as u8) * 64 + (63 - diff.leading_zeros() as u8);
             }
         }
         0
+    }
+
+    /// Return the lowest set bit index `>= from`, or `None` if no bits in `from..=255` are set.
+    #[inline]
+    pub(crate) fn next_set_bit(&self, from: u8) -> Option<u8> {
+        let start_word = (from / 64) as usize;
+        let start_bit = from % 64;
+        let first = read_u64(&self.0, start_word) & (u64::MAX << start_bit);
+        if first != 0 {
+            return Some((start_word as u8) * 64 + first.trailing_zeros() as u8);
+        }
+        for word in (start_word + 1)..4 {
+            let w = read_u64(&self.0, word);
+            if w != 0 {
+                return Some((word as u8) * 64 + w.trailing_zeros() as u8);
+            }
+        }
+        None
+    }
+
+    /// OR bits in `[start, start + count)` from `src` into `self`.
+    /// Caller ensures `start as u16 + count <= 256`.
+    #[inline]
+    pub(crate) fn or_bit_range(&mut self, src: &H256, start: u8, count: u16) {
+        debug_assert!(start as u16 + count <= 256);
+        let lo = start as u16;
+        let hi = lo + count;
+        for word in 0..4u16 {
+            let w_lo = word * 64;
+            let w_hi = w_lo + 64;
+            if hi <= w_lo || lo >= w_hi {
+                continue;
+            }
+            let bit_lo = lo.saturating_sub(w_lo);
+            let bit_hi = hi.min(w_hi) - w_lo;
+            let mask = (u64::MAX << bit_lo) & (u64::MAX >> (64 - bit_hi));
+            let w_idx = word as usize;
+            let offset = w_idx * 8;
+            let dst = read_u64(&self.0, w_idx) | (read_u64(&src.0, w_idx) & mask);
+            self.0[offset..offset + 8].copy_from_slice(&dst.to_le_bytes());
+        }
     }
 
     /// Treat H256 as a path in a tree
@@ -93,9 +143,17 @@ impl PartialOrd for H256 {
 }
 
 impl Ord for H256 {
+    #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
         // Compare bits from heigher to lower (255..0)
-        self.0.iter().rev().cmp(other.0.iter().rev())
+        for word in (0..4).rev() {
+            let a = read_u64(&self.0, word);
+            let b = read_u64(&other.0, word);
+            if a != b {
+                return a.cmp(&b);
+            }
+        }
+        Ordering::Equal
     }
 }
 
