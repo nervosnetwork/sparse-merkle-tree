@@ -4,7 +4,7 @@
 use crate::{
     error::{Error, Result},
     merge::{into_merge_value, merge, MergeValue},
-    merkle_proof::MerkleProof,
+    merkle_proof::{sort_proof_keys, MerkleProof},
     traits::{Hasher, StoreReadOps, StoreWriteOps, Value},
     tree::{BranchKey, BranchNode},
     vec::Vec,
@@ -280,14 +280,13 @@ impl<H: Hasher + Default, V: Value, S: StoreReadOps<V>> SparseMerkleTree<H, V, S
         Ok(self.store.get_leaf(key)?.unwrap_or_else(V::zero))
     }
 
-    /// Generate merkle proof
+    /// Generate a Merkle proof for a nonempty set of distinct keys.
     pub fn merkle_proof(&self, mut keys: Vec<H256>) -> Result<MerkleProof> {
         if keys.is_empty() {
             return Err(Error::EmptyKeys);
         }
 
-        // sort keys
-        keys.sort_unstable();
+        sort_proof_keys(&mut keys)?;
 
         // Collect leaf bitmaps
         let mut leaves_bitmap: Vec<H256> = Default::default();

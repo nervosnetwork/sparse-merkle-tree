@@ -6,6 +6,15 @@ use crate::{
     H256, MAX_STACK_SIZE,
 };
 
+// Each fork on the proof stack must separate two distinct keys.
+pub(crate) fn sort_proof_keys(keys: &mut [H256]) -> Result<()> {
+    keys.sort_unstable();
+    if keys.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(Error::CorruptedProof);
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MerkleProof {
     // leaf bitmap, bitmap.get_bit(height) is true means there need a non zero sibling in this height
@@ -58,11 +67,7 @@ impl MerkleProof {
                 actual: leaves_keys.len(),
             });
         }
-        // sort leaves keys
-        leaves_keys.sort_unstable();
-        if leaves_keys.windows(2).any(|keys| keys[0] == keys[1]) {
-            return Err(Error::CorruptedProof);
-        }
+        sort_proof_keys(&mut leaves_keys)?;
 
         let (leaves_bitmap, merkle_path) = self.take();
 
@@ -223,6 +228,9 @@ impl CompiledMerkleProof {
         mut callback: F,
     ) -> Result<H256> {
         leaves.sort_unstable_by_key(|(k, _v)| *k);
+        if leaves.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err(Error::CorruptedProof);
+        }
         let mut program_index = 0;
         let mut leaf_index = 0;
         let mut stack: Vec<(u16, H256, MergeValue)> = Vec::new();
